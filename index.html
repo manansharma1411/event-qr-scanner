@@ -1,10 +1,336 @@
+
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Event QR Scanner</title>
+
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 20px;
+      background: #111827;
+      color: white;
+      font-family: Arial, sans-serif;
+      text-align: center;
+    }
+
+    .container {
+      max-width: 520px;
+      margin: 25px auto;
+    }
+
+    h1 { font-size: 27px; }
+
+    #reader {
+      width: 100%;
+      max-width: 450px;
+      margin: 25px auto;
+      background: white;
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    #status {
+      padding: 18px;
+      margin: 18px auto;
+      background: #263449;
+      border-radius: 10px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      line-height: 1.5;
+    }
+
+    button, input {
+      width: 100%;
+      max-width: 450px;
+      padding: 14px;
+      margin: 8px auto;
+      border: 0;
+      border-radius: 9px;
+      font-size: 16px;
+    }
+
+    button {
+      background: #2563eb;
+      color: white;
+      cursor: pointer;
+    }
+
+    button:disabled { opacity: .5; }
+
+    .close {
+      background: #dc3545;
+    }
+
+    .secondary {
+      background: #475569;
+    }
+
+    #manualArea { margin-top: 22px; }
+
+    #manualInput {
+      background: white;
+      color: #111827;
+    }
+  </style>
 </head>
+
 <body>
-  <h1>Event QR Scanner</h1>
-  <p>Scanner deployment is being configured.</p>
+
+<div class="container">
+
+  <h1>EVENT QR SCANNER</h1>
+
+  <p>Position the participant's QR code inside the scanning area.</p>
+
+  <div id="status">Ready. Tap Start Camera to begin.</div>
+
+  <button id="startButton" onclick="startCamera()">
+    Start Camera
+  </button>
+
+  <div id="reader"></div>
+
+  <div id="manualArea">
+    <p>Camera not working? Enter the QR text manually.</p>
+    <input
+      id="manualInput"
+      type="text"
+      placeholder="Enter scanned QR text (PASS:...)"
+    >
+    <button class="secondary" onclick="submitManual()">
+      Submit QR
+    </button>
+  </div>
+
+  <button class="close" onclick="closeScanner()">
+    Close Scanner
+  </button>
+
+</div>
+
+<script>
+
+let qrScanner = null;
+let cameraStarted = false;
+let busy = false;
+let stopped = false;
+let parentOrigin = null;
+
+const statusBox = document.getElementById("status");
+const startButton = document.getElementById("startButton");
+
+
+function showStatus(message) {
+  statusBox.textContent = message;
+}
+
+
+/******** CHECK PARENT WINDOW ********/
+
+function sendToDashboard(scannedText) {
+
+  if (!window.opener || window.opener.closed) {
+    showStatus("ERROR: Original dashboard is not available.");
+    return;
+  }
+
+  if (busy || stopped) return;
+
+  if (!scannedText || !scannedText.startsWith("PASS:")) {
+    showStatus("INVALID QR CODE. Please scan an event pass.");
+    return;
+  }
+
+  busy = true;
+
+  showStatus("QR detected. Verifying participant...");
+
+  window.opener.postMessage({
+    type: "EVENT_PASS_SCANNED",
+    text: scannedText
+  }, "*");
+}
+
+
+/******** START CAMERA ********/
+
+async function startCamera() {
+
+  if (cameraStarted || stopped) return;
+
+  try {
+
+    if (!window.isSecureContext) {
+      throw new Error("Camera requires a secure HTTPS connection.");
+    }
+
+    if (
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia
+    ) {
+      throw new Error("Camera API is unavailable.");
+    }
+
+    if (typeof Html5Qrcode === "undefined") {
+      throw new Error("QR library could not load. Check internet.");
+    }
+
+    startButton.disabled = true;
+    showStatus("Requesting camera permission...");
+
+    qrScanner = new Html5Qrcode("reader");
+
+    await qrScanner.start(
+      { facingMode: "environment" },
+      {
+        fps: 10,
+        qrbox: { width: 250, height: 250 },
+        aspectRatio: 1
+      },
+
+      function(decodedText) {
+        sendToDashboard(decodedText);
+        try {
+          qrScanner.pause(true);
+        } catch(e) {}
+      },
+
+      function() {
+        // Ignore normal frame decode failures.
+      }
+    );
+
+    cameraStarted = true;
+    showStatus("Camera ready. Scan a participant pass.");
+
+  } catch(error) {
+
+    startButton.disabled = false;
+
+    showStatus(
+      "CAMERA ERROR\n\n" +
+      "Name: " + (error?.name || "Unknown") +
+      "\nMessage: " + (error?.message || String(error))
+    );
+
+    console.error("Camera error:", error);
+  }
+}
+
+
+/******** MANUAL QR ENTRY ********/
+
+function submitManual() {
+
+  const value = document.getElementById("manualInput").value.trim();
+
+  if (!value) {
+    showStatus("Enter the QR text first.");
+    return;
+  }
+
+  sendToDashboard(value);
+}
+
+
+/******** RECEIVE DASHBOARD RESULT ********/
+
+window.addEventListener("message", function(event) {
+
+  if (event.source !== window.opener) return;
+
+  // Accept messages only from the Apps Script parent.
+  let host;
+
+  try {
+    host = new URL(event.origin).hostname;
+  } catch(e) {
+    return;
+  }
+
+  if (
+    host !== "script.google.com" &&
+    !host.endsWith(".googleusercontent.com")
+  ) {
+    return;
+  }
+
+  const data = event.data;
+
+  if (!data || data.type !== "EVENT_PASS_RESULT") return;
+
+  const result = data.result;
+
+  if (!result) return;
+
+  if (result.status === "VALID") {
+
+    showStatus(
+      "✓ ENTRY APPROVED\n\n" +
+      "Participant: " + result.name +
+      "\nPass ID: " + result.passId
+    );
+
+  } else if (result.status === "USED") {
+
+    showStatus(
+      "⚠ ALREADY USED\n\n" +
+      "Participant: " + result.name +
+      "\nPass ID: " + result.passId
+    );
+
+  } else {
+
+    showStatus("✕ " + (result.message || "Verification failed."));
+
+  }
+
+  setTimeout(async function() {
+
+    if (stopped) return;
+
+    busy = false;
+
+    if (qrScanner && cameraStarted) {
+      try {
+        await qrScanner.resume();
+        showStatus("Ready for the next participant.");
+      } catch(error) {
+        showStatus("Scan completed. Restart the camera if necessary.");
+      }
+    }
+
+  }, 2500);
+
+});
+
+
+/******** CLOSE SCANNER ********/
+
+async function closeScanner() {
+
+  stopped = true;
+
+  if (qrScanner && cameraStarted) {
+    try {
+      await qrScanner.stop();
+      qrScanner.clear();
+    } catch(error) {
+      console.error(error);
+    }
+  }
+
+  window.close();
+}
+
+</script>
+
 </body>
 </html>

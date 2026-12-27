@@ -56,6 +56,7 @@
   let cameraStarted = false;
   let busy = false;
   let stopped = false;
+  let readyRetry = null;
 
   function setStatus(message) { $("status").textContent = message; }
   function showResult(message, ok) {
@@ -67,13 +68,22 @@
   function validDashboardOrigin(origin) {
     try {
       const u = new URL(origin);
-      return u.protocol === "https:" && DASHBOARD_HOSTS.includes(u.hostname);
+      return u.protocol === "https:" &&
+        (u.hostname === "script.google.com" || u.hostname.endsWith(".googleusercontent.com"));
     } catch (_) { return false; }
   }
 
   // The opener authenticates this window by checking source + exact GitHub origin.
-  if (window.opener) {
+  function announceReady() {
+    if (initialized || !window.opener || window.opener.closed) return;
+    // The dashboard validates this window's exact origin and window reference.
     window.opener.postMessage({type:"EVENT_SCANNER_READY"}, "*");
+  }
+
+  if (window.opener) {
+    announceReady();
+    // Retry in case the first ready message arrives before the dashboard listener is active.
+    readyRetry = setInterval(announceReady, 1000);
   } else {
     setStatus("Open this scanner from the EMS V2 Check-in Scanner dashboard.");
   }
@@ -89,6 +99,9 @@
       $("startButton").disabled = false;
       $("manualSubmit").disabled = false;
       setStatus("Securely connected. Start the camera or enter a QR payload manually.");
+      // Confirm initialization so the dashboard does not report a false connection.
+      window.opener.postMessage({type:"EVENT_SCANNER_ACK", eventId:String(data.eventId || "")}, parentOrigin);
+      if (readyRetry) { clearInterval(readyRetry); readyRetry = null; }
       return;
     }
 

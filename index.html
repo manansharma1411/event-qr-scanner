@@ -3,23 +3,23 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin">
   <title>EMS V2 — QR Scanner</title>
-  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" crossorigin="anonymous"></script>
   <style>
     *{box-sizing:border-box}
     body{margin:0;min-height:100vh;background:#101827;color:#eef3fb;font-family:Arial,sans-serif;display:grid;place-items:center;padding:18px}
     .card{width:100%;max-width:480px;background:#1a2638;border:1px solid #2c3b51;border-radius:18px;padding:22px;box-shadow:0 18px 50px #0005}
     h1{font-size:22px;margin:0 0 7px}.sub{color:#aab8cc;font-size:13px;line-height:1.5;margin:0 0 18px}
-    #eventName{font-weight:bold;color:#9fc2ff;margin-bottom:14px;font-size:13px}
-    #status{background:#26364d;color:#dce8f8;padding:13px;border-radius:10px;font-size:13px;line-height:1.5;margin:14px 0}
-    #reader{width:100%;overflow:hidden;border-radius:12px;background:#0b1220}
+    #eventName{font-weight:bold;color:#9fc2ff;margin-bottom:14px;font-size:13px;overflow-wrap:anywhere}
+    #status{background:#26364d;color:#dce8f8;padding:13px;border-radius:10px;font-size:13px;line-height:1.5;margin:14px 0;white-space:pre-line}
+    #reader{width:100%;overflow:hidden;border-radius:12px;background:#0b1220;min-height:20px}
     button{border:0;border-radius:9px;padding:12px 16px;background:#3977d5;color:white;font-weight:bold;cursor:pointer}
     button:disabled{opacity:.5;cursor:not-allowed}
-    .actions{display:flex;gap:9px;flex-wrap:wrap;margin:14px 0}
-    .actions button{flex:1}
+    .actions{display:flex;gap:9px;flex-wrap:wrap;margin:14px 0}.actions button{flex:1}
     .manual{display:flex;gap:8px;margin-top:14px}.manual input{min-width:0;flex:1;padding:12px;border-radius:9px;border:1px solid #3b4c64;background:#101827;color:white}
     .secondary{background:#34445b}
-    .result{display:none;padding:15px;border-radius:10px;margin-top:14px;line-height:1.5;font-size:14px}
+    .result{display:none;padding:15px;border-radius:10px;margin-top:14px;line-height:1.5;font-size:14px;white-space:pre-line;overflow-wrap:anywhere}
     .approved{display:block;background:#123d2d;color:#baf3d4}.rejected{display:block;background:#51252b;color:#ffd0d0}
     .small{font-size:11px;color:#8798af;margin-top:16px;line-height:1.5}
   </style>
@@ -29,17 +29,17 @@
     <h1>EMS V2 QR Scanner</h1>
     <p class="sub">Scan a participant's event pass. Each pass can be accepted only once.</p>
     <div id="eventName">Connecting to EMS V2 dashboard…</div>
-    <div id="status" role="status">Waiting for secure dashboard connection.</div>
+    <div id="status" role="status" aria-live="polite">Waiting for secure dashboard connection.</div>
     <div id="reader"></div>
     <div class="actions">
       <button id="startButton" disabled>Start camera</button>
       <button id="stopButton" class="secondary" disabled>Stop camera</button>
     </div>
     <div class="manual">
-      <input id="manualInput" type="text" placeholder="Enter PASS:eventId:token" autocomplete="off">
+      <input id="manualInput" type="text" placeholder="Enter PASS:eventId:token" autocomplete="off" maxlength="220" spellcheck="false">
       <button id="manualSubmit" disabled>Submit</button>
     </div>
-    <div id="result" class="result"></div>
+    <div id="result" class="result" aria-live="polite"></div>
     <p class="small">This page does not store your EMS login token. All pass checks are performed by the authenticated EMS V2 dashboard and server.</p>
     <div class="actions"><button id="closeButton" class="secondary">Close scanner</button></div>
   </main>
@@ -47,16 +47,22 @@
 <script>
 (() => {
   "use strict";
-  const DASHBOARD_HOSTS = ["script.google.com", "script.googleusercontent.com"];
+  const DASHBOARD_HOSTS = new Set(["script.google.com", "script.googleusercontent.com"]);
   const SCANNER_ORIGIN = "https://manansharma1411.github.io";
+  const REQUEST_TIMEOUT_MS = 15000;
   const $ = id => document.getElementById(id);
+
   let parentOrigin = "";
+  let selectedEventId = "";
   let initialized = false;
   let qrScanner = null;
   let cameraStarted = false;
   let busy = false;
   let stopped = false;
   let readyRetry = null;
+  let requestTimer = null;
+  let resumeTimer = null;
+  let activeRequestId = "";
 
   function setStatus(message) { $("status").textContent = message; }
   function showResult(message, ok) {
@@ -64,110 +70,172 @@
     el.textContent = message;
     el.className = "result " + (ok ? "approved" : "rejected");
   }
-
   function validDashboardOrigin(origin) {
     try {
       const u = new URL(origin);
-      return u.protocol === "https:" &&
-        (u.hostname === "script.google.com" || u.hostname.endsWith(".googleusercontent.com"));
+      return u.protocol === "https:" && DASHBOARD_HOSTS.has(u.hostname) && u.origin === origin;
     } catch (_) { return false; }
   }
-
-  // The opener authenticates this window by checking source + exact GitHub origin.
-  function announceReady() {
-    if (initialized || !window.opener || window.opener.closed) return;
-    // The dashboard validates this window's exact origin and window reference.
-    window.opener.postMessage({type:"EVENT_SCANNER_READY"}, "*");
+  function clearRequestTimer() {
+    if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
+  }
+  function clearResumeTimer() {
+    if (resumeTimer) { clearTimeout(resumeTimer); resumeTimer = null; }
+  }
+  function resumeCameraSoon() {
+    clearResumeTimer();
+    resumeTimer = setTimeout(() => {
+      resumeTimer = null;
+      if (cameraStarted && qrScanner && !busy && !stopped) {
+        try { qrScanner.resume(); } catch (_) {}
+      }
+    }, 1200);
+  }
+  function finishRejected(message, status) {
+    busy = false;
+    activeRequestId = "";
+    clearRequestTimer();
+    showResult(message, false);
+    setStatus(status || "ENTRY NOT APPROVED");
+    $("manualInput").value = "";
+    resumeCameraSoon();
   }
 
+  // The READY message contains no credential. The dashboard validates both
+  // this window reference and this page's exact GitHub Pages origin.
+  function announceReady() {
+    if (initialized || !window.opener || window.opener.closed) return;
+    window.opener.postMessage({ type: "EVENT_SCANNER_READY" }, "*");
+  }
   if (window.opener) {
     announceReady();
-    // Retry in case the first ready message arrives before the dashboard listener is active.
     readyRetry = setInterval(announceReady, 1000);
   } else {
     setStatus("Open this scanner from the EMS V2 Check-in Scanner dashboard.");
   }
 
-  window.addEventListener("message", async event => {
+  window.addEventListener("message", event => {
     if (event.source !== window.opener || !validDashboardOrigin(event.origin)) return;
-    const data = event.data || {};
+    const data = event.data;
+    if (!data || typeof data !== "object") return;
 
     if (data.type === "EVENT_SCANNER_INIT") {
+      const incomingEventId = String(data.eventId || "").trim().toUpperCase();
+      if (!/^[A-Z0-9_-]{3,60}$/.test(incomingEventId)) return;
+      if (initialized) {
+        // Re-ACK only the same initialization; never allow event/origin switching.
+        if (event.origin === parentOrigin && incomingEventId === selectedEventId) {
+          window.opener.postMessage({ type: "EVENT_SCANNER_ACK", eventId: selectedEventId }, parentOrigin);
+        }
+        return;
+      }
       parentOrigin = event.origin;
+      selectedEventId = incomingEventId;
       initialized = true;
-      $("eventName").textContent = "Selected event: " + String(data.eventName || data.eventId || "");
+      const eventName = String(data.eventName || selectedEventId).slice(0, 120);
+      $("eventName").textContent = "Selected event: " + eventName + " (" + selectedEventId + ")";
       $("startButton").disabled = false;
       $("manualSubmit").disabled = false;
       setStatus("Securely connected. Start the camera or enter a QR payload manually.");
-      // Confirm initialization so the dashboard does not report a false connection.
-      window.opener.postMessage({type:"EVENT_SCANNER_ACK", eventId:String(data.eventId || "")}, parentOrigin);
+      window.opener.postMessage({ type: "EVENT_SCANNER_ACK", eventId: selectedEventId }, parentOrigin);
       if (readyRetry) { clearInterval(readyRetry); readyRetry = null; }
       return;
     }
 
-    if (data.type !== "EVENT_PASS_RESULT" || !initialized || event.origin !== parentOrigin) return;
+    if (data.type !== "EVENT_PASS_RESULT" || !initialized || event.origin !== parentOrigin || !busy || String(data.requestId || "") !== activeRequestId) return;
+    const result = data.result && typeof data.result === "object" ? data.result : {};
     busy = false;
-    const result = data.result || {};
+    activeRequestId = "";
+    clearRequestTimer();
     if (result.status === "VALID") {
       const details = [result.message || "ENTRY APPROVED", result.name, result.registrationNumber, result.passId]
-        .filter(Boolean).join("\n");
+        .filter(Boolean).map(value => String(value).slice(0, 160)).join("\n");
       showResult(details, true);
       setStatus("ENTRY APPROVED");
     } else {
-      showResult(result.message || (result.status === "USED" ? "This pass has already been used." : "Invalid pass."), false);
+      const message = String(result.message || (result.status === "USED" ? "This pass has already been used." : "Invalid pass.")).slice(0, 500);
+      showResult(message, false);
       setStatus(result.status === "USED" ? "ALREADY CHECKED IN" : "ENTRY NOT APPROVED");
     }
     $("manualInput").value = "";
-    if (cameraStarted && qrScanner && !stopped) {
-      setTimeout(() => { if (cameraStarted && qrScanner && !busy && !stopped) qrScanner.resume(); }, 1800);
-    }
+    resumeCameraSoon();
   });
 
   function submitPayload(payload) {
-    if (!initialized || !parentOrigin) { setStatus("Scanner is not connected to EMS V2."); return; }
+    if (!initialized || !parentOrigin || !window.opener || window.opener.closed) {
+      setStatus("Scanner is not connected to EMS V2.");
+      return;
+    }
     if (busy) return;
     const value = String(payload || "").trim();
-    if (!/^PASS:[^:]+:[A-Za-z0-9-]{20,200}$/.test(value)) {
-      showResult("Invalid QR format.", false);
-      setStatus("The QR payload is not a valid EMS V2 pass.");
+    const match = /^PASS:([A-Z0-9_-]{3,60}):([A-Za-z0-9-]{20,200})$/.exec(value);
+    if (!match) {
+      finishRejected("Invalid QR format.", "The QR payload is not a valid EMS V2 pass.");
+      return;
+    }
+    if (match[1].toUpperCase() !== selectedEventId) {
+      finishRejected("This pass belongs to a different event.", "WRONG EVENT — select the matching event in EMS V2.");
       return;
     }
     busy = true;
+    activeRequestId = (window.crypto && typeof window.crypto.randomUUID === "function")
+      ? window.crypto.randomUUID()
+      : String(Date.now()) + "-" + Math.random().toString(36).slice(2);
     showResult("Validating pass…", true);
     setStatus("Checking pass with EMS V2. Please wait…");
-    window.opener.postMessage({type:"EVENT_PASS_SCANNED", qrText:value, eventId:value.split(":")[1]}, parentOrigin);
+    requestTimer = setTimeout(() => {
+      requestTimer = null;
+      if (!busy) return;
+      finishRejected("No response received from EMS V2. Please try again.", "VALIDATION TIMED OUT");
+    }, REQUEST_TIMEOUT_MS);
+    window.opener.postMessage({ type: "EVENT_PASS_SCANNED", qrText: value, eventId: selectedEventId, requestId: activeRequestId }, parentOrigin);
   }
 
   async function startCamera() {
-    if (!initialized) return;
-    if (cameraStarted) return;
+    if (!initialized || cameraStarted) return;
+    if (typeof window.Html5Qrcode !== "function") {
+      setStatus("QR scanner library failed to load. Refresh this page and try again.");
+      return;
+    }
     try {
+      stopped = false;
       qrScanner = new Html5Qrcode("reader");
       await qrScanner.start(
-        {facingMode:"environment"},
-        {fps:10,qrbox:{width:250,height:250}},
+        { facingMode: "environment" },
+        { fps: 10, qrbox: { width: 250, height: 250 } },
         decodedText => {
-          if (busy) return;
-          qrScanner.pause(true);
+          if (busy || stopped) return;
+          try { qrScanner.pause(true); } catch (_) {}
           submitPayload(decodedText);
         },
         () => {}
       );
       cameraStarted = true;
-      stopped = false;
       $("startButton").disabled = true;
       $("stopButton").disabled = false;
       setStatus("Camera active. Point it at an EMS V2 QR pass.");
     } catch (error) {
-      setStatus("Could not start camera. Check browser camera permission and use HTTPS. " + (error.message || ""));
+      cameraStarted = false;
+      stopped = false;
+      $("startButton").disabled = !initialized;
+      $("stopButton").disabled = true;
+      const detail = error && error.message ? String(error.message).slice(0, 180) : "";
+      setStatus("Could not start camera. Check browser camera permission and use HTTPS. " + detail);
+      try { if (qrScanner) await qrScanner.clear(); } catch (_) {}
+      qrScanner = null;
     }
   }
 
   async function stopCamera() {
     stopped = true;
+    clearResumeTimer();
     if (qrScanner && cameraStarted) {
-      try { await qrScanner.stop(); await qrScanner.clear(); } catch (_) {}
+      try { await qrScanner.stop(); } catch (_) {}
+      try { await qrScanner.clear(); } catch (_) {}
+    } else if (qrScanner) {
+      try { await qrScanner.clear(); } catch (_) {}
     }
+    qrScanner = null;
     cameraStarted = false;
     $("startButton").disabled = !initialized;
     $("stopButton").disabled = true;
@@ -178,8 +246,18 @@
   $("stopButton").addEventListener("click", stopCamera);
   $("manualSubmit").addEventListener("click", () => submitPayload($("manualInput").value));
   $("manualInput").addEventListener("keydown", e => { if (e.key === "Enter") submitPayload($("manualInput").value); });
-  $("closeButton").addEventListener("click", async () => { await stopCamera(); window.close(); });
-  window.addEventListener("beforeunload", () => { if (qrScanner && cameraStarted) qrScanner.stop().catch(()=>{}); });
+  $("closeButton").addEventListener("click", async () => {
+    clearRequestTimer();
+    busy = false;
+    activeRequestId = "";
+    await stopCamera();
+    if (window.opener && !window.opener.closed) window.close();
+  });
+  window.addEventListener("beforeunload", () => {
+    clearRequestTimer(); clearResumeTimer();
+    if (readyRetry) clearInterval(readyRetry);
+    if (qrScanner && cameraStarted) qrScanner.stop().catch(() => {});
+  });
 })();
 </script>
 </body>

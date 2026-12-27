@@ -115,13 +115,28 @@
   }
 
   window.addEventListener("message", event => {
-    if (event.source !== window.opener || !validDashboardOrigin(event.origin)) return;
     const data = event.data;
+    if (data && data.type === "EVENT_SCANNER_INIT") {
+      // Diagnostic feedback only; the security checks below remain mandatory.
+      if (event.source !== window.opener) {
+        setStatus("Connection rejected: message did not come from the scanner's opener window.");
+        return;
+      }
+      if (!validDashboardOrigin(event.origin)) {
+        setStatus("Connection rejected: unsupported dashboard origin: " + String(event.origin).slice(0, 180));
+        return;
+      }
+    } else if (event.source !== window.opener || !validDashboardOrigin(event.origin)) {
+      return;
+    }
     if (!data || typeof data !== "object") return;
 
     if (data.type === "EVENT_SCANNER_INIT") {
       const incomingEventId = String(data.eventId || "").trim().toUpperCase();
-      if (!/^[A-Z0-9_-]{3,60}$/.test(incomingEventId)) return;
+      if (!/^[A-Z0-9_-]{3,60}$/.test(incomingEventId)) {
+        setStatus("Connection rejected: invalid event ID received: " + incomingEventId.slice(0, 100));
+        return;
+      }
       if (initialized) {
         // Re-ACK only the same initialization; never allow event/origin switching.
         if (event.origin === parentOrigin && incomingEventId === selectedEventId) {
